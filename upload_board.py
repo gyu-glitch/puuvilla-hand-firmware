@@ -15,9 +15,14 @@ import serial
 import serial.tools.list_ports
 
 HERE = Path(__file__).resolve().parent
-BIN = HERE / "bin"
-PARTS = [("0x0", "hand_bench_test.ino.bootloader.bin"), ("0x8000", "hand_bench_test.ino.partitions.bin"),
-         ("0xe000", "boot_app0.bin"), ("0x10000", "hand_bench_test.ino.bin")]
+# --rc522 : RC522(NFC) 리더 판(bin_rc522). 없으면 M7E 판(bin)
+RC522 = "--rc522" in sys.argv
+if RC522:
+    sys.argv.remove("--rc522")
+BIN = HERE / ("bin_rc522" if RC522 else "bin")
+APP = "hand_rc522.ino" if RC522 else "hand_bench_test.ino"
+PARTS = [("0x0", APP + ".bootloader.bin"), ("0x8000", APP + ".partitions.bin"),
+         ("0xe000", "boot_app0.bin"), ("0x10000", APP + ".bin")]
 
 
 def find_port():
@@ -71,11 +76,19 @@ def main():
         line = s.readline().decode("utf-8", "replace").strip()
         if not line:
             continue
+        if RC522:
+            if line.startswith("# RC522") or line.startswith("TAG_") or "지금" in line or "LED RMT" in line or "ERROR" in line:
+                print("  보드:", line)
+            continue
         if line.startswith("# POWER") or "지금" in line or "LED RMT" in line or "TEMPER" in line:
             print("  보드:", line)
         if line.startswith("# POWER BOOT") or line.startswith("# POWER STATE"):
             seen_power = line
     s.close()
+    if RC522:
+        print("\n위 'RC522 VERSION' 줄 확인: 0x91·0x92 = 정품, 0x82 = 11/3 에 잘 안 읽힌 종류, 응답 없음 = 3.3V·GND·SPI 선")
+        print("태그를 대면 TAG_ON 줄이 떠야 함 (10초 안에 대 보면 위에 찍힘)")
+        return 0
     ok27 = seen_power and (("power=27.00" in seen_power and "saved=yes" in seen_power)
                            or ("current=27.00" in seen_power and "saved=27.00" in seen_power))
     if ok27:
