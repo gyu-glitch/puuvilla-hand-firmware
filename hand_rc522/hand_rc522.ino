@@ -153,7 +153,6 @@ bool pollOnce(char *uid) {
 // ---------------- 연출 — hand_bench_test 와 같음 ----------------
 const uint8_t FX_R = 255, FX_G = 169, FX_B = 87;
 bool autoFx = true;
-int16_t fxLevel = 0;
 uint32_t lastFx = 0, lastHealth = 0;
 bool manual = false;
 // 리더 자리 표시 (2026-11-30): 평소엔 띠 한쪽 끝 markN 칸만 켜 둠(깜빡임 없음),
@@ -228,7 +227,6 @@ void handleCommand() {
   else if (c0 == 's' && commandLength == 1) { running = true; io.println("# READING"); }
   else if (c0 == 'x' && commandLength == 1) { running = false; io.println("# 읽기 멈춤"); }
   else if (c0 == 'i' && commandLength == 1) { reinitReader("manual"); reportVersion(); running = true; }
-  else if (c0 == 'e' || c0 == 't' || c0 == 'p') io.println("# RC522 판: 출력·전력 모드·온도 명령 없음 (M7E 전용)");
   else help();
   commandLength = 0;
 }
@@ -240,7 +238,7 @@ void pollBus() {
   while (busSerial.available()) {
     const char c = char(busSerial.read());
     if (c == '\n' || c == '\r') {
-      bool ok = !busTooLong && busLength >= 1 && busLength <= 4 && strchr("1cnbqrguwoavsxiphetglmk", busCmd[0]) != nullptr;
+      bool ok = !busTooLong && busLength >= 1 && busLength <= 4 && strchr("1cnbqrguwoavsxihglmk", busCmd[0]) != nullptr;   // M7E 전용 e·t·p(모니터가 보내는 온도 기록 명령 등)는 받지 않고 버림
       for (uint8_t i = 1; ok && i < busLength; ++i) if (busCmd[i] < '0' || busCmd[i] > '9') ok = false;
       if (ok) { memcpy(command, busCmd, busLength); commandLength = busLength; handleCommand(); }
       busLength = 0; busTooLong = false;
@@ -307,8 +305,8 @@ void loop() {
   if (tagPresent && millis() - lastTag >= TAG_GONE_MS) { tagPresent = false; io.println("TAG_OFF"); }
   if (now - lastHealth >= 10000) {
     lastHealth = now;
-    // 브리지·모니터가 읽는 형식 유지: frames = 묻기 횟수, tags = 읽힘 횟수. thermal·level·pmode 는 RC522 에 없어서 0
-    io.printf("# HEALTH frames=%lu bad_crc=0 uart_errors=%lu tags=%lu thermal=0 running=%u level=0 rf_fault=0 pmode=0 reinits=%lu reader=rc522\n",
+    // 브리지·모니터가 읽는 이름 유지: frames = 묻기 횟수, tags = 읽힘 횟수, running. M7E 전용 항목(온도·발열 단계 등)은 뺌
+    io.printf("# HEALTH frames=%lu reader_errors=%lu tags=%lu running=%u reinits=%lu reader=rc522\n",
               (unsigned long)attempts, (unsigned long)readerErrors, (unsigned long)reads, running, (unsigned long)reinits);
   }
   if (autoFx && !manual && now - lastFx >= 20) {
