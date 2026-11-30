@@ -155,6 +155,22 @@ bool autoFx = true;
 int16_t fxLevel = 0;
 uint32_t lastFx = 0, lastHealth = 0;
 bool manual = false;
+// 리더 자리 표시 (2026-11-30): 평소엔 띠 한쪽 끝 markN 칸만 켜 둠(깜빡임 없음),
+// 태그가 읽히면 그 끝에서 반대쪽으로 약 0.6초에 번져 전체가 켜지고, 떼면 약 1.2초에 표시 칸으로 줄어듦
+uint16_t markN = 20;                     // m0..m200 (저장). 0 = 평소 전부 끔
+bool markAtEnd = true;                   // k1 = 띠 끝 쪽(마지막 칸), k0 = 처음 쪽(첫 칸)
+int32_t reach = 0;                       // 표시 끝에서부터 켜진 칸 수 x 16 (가장자리를 부드럽게)
+bool fxDirty = true;
+void drawReach() {
+  const int32_t full = reach / 16, frac = reach % 16;
+  for (uint16_t j = 0; j < nPix; ++j) {
+    const uint16_t i = markAtEnd ? nPix - 1 - j : j;   // j = 표시 끝에서 센 거리
+    const uint16_t lvl = j < full ? 16 : j == full ? frac : 0;
+    px[i][0] = FX_R * lvl / 16; px[i][1] = FX_G * lvl / 16; px[i][2] = FX_B * lvl / 16;
+  }
+  for (uint16_t i = nPix; i < MAX_PIX; ++i) { px[i][0] = px[i][1] = px[i][2] = 0; }
+  showLeds();
+}
 
 char command[24];
 size_t commandLength = 0;
@@ -163,7 +179,8 @@ void help() {
   io.printf("# LED RMT ready=%u pixels=%u brightness=%u\n", ledOk, nPix, bright);
   io.printf("# RC522 STATE version=0x%02X range=%u reinits=%lu\n", version, rangeLevel, (unsigned long)reinits);
   io.println("# ---- LED ----  1 = 첫 칸 색 순서   q0..q5 = 색 순서   c = 한 칸씩   n200 = 칸 수   b100 = 밝기");
-  io.println("# r g u w = 전체 빨강 초록 파랑 흰색   o = 끔   a = 태그 연출 켬/끔   l = 연출 색으로 켬");
+  io.println("# r g u w = 전체 빨강 초록 파랑 흰색   o = 색 끄고 표시로 돌아감   a = 태그 연출 켬/끔   l = 연출 색으로 켬");
+  io.printf("# 리더 자리 표시: m20 = 한쪽 끝 20칸(지금 %u, m0 = 끔)   k1 = 끝 쪽 / k0 = 처음 쪽(지금 %s)   둘 다 저장됨\n", markN, markAtEnd ? "끝" : "처음");
   io.println("# ---- 태그(RC522) ----  s = 읽기 시작   x = 멈춤   i = 리더 다시 초기화   g0..g4 = 송신 세기 단계(저장)   v = 읽힐 때마다 보기");
   io.printf("# 지금: 칸 %u, 밝기 %u%%, 색 순서 %s, 연출 %s, 리더 %s\n", nPix, bright, ORD_NAME[order], autoFx ? "켬" : "끔", running ? "읽는 중" : "멈춤");
 }
@@ -190,16 +207,21 @@ void handleCommand() {
   long val = strtol(command + 1, nullptr, 10);
   if (c0 == '1' && commandLength == 1) firstPixelTest();
   else if (c0 == 'c' && commandLength == 1) chase();
-  else if (c0 == 'n') { if (val >= 1 && val <= MAX_PIX) { clearAll(); nPix = MAX_PIX; showLeds(); nPix = uint16_t(val); io.printf("# 칸 수 %u\n", nPix); } else io.printf("# n1..n%u\n", MAX_PIX); }
+  else if (c0 == 'n') { if (val >= 1 && val <= MAX_PIX) { clearAll(); nPix = MAX_PIX; showLeds(); nPix = uint16_t(val); fxDirty = true; io.printf("# 칸 수 %u\n", nPix); } else io.printf("# n1..n%u\n", MAX_PIX); }
   else if (c0 == 'b') { if (val >= 0 && val <= 100) { bright = uint8_t(val); showLeds(); io.printf("# 밝기 %u%%\n", bright); } else io.println("# b0..b100"); }
   else if (c0 == 'q') { if (val >= 0 && val <= 5) { order = uint8_t(val); showLeds(); io.printf("# 색 순서 %s\n", ORD_NAME[order]); } else io.println("# q0..q5"); }
   else if (commandLength == 1 && (c0 == 'r' || c0 == 'g' || c0 == 'u' || c0 == 'w' || c0 == 'o')) {
     manual = (c0 != 'o');
-    if (c0 == 'r') fillAll(255, 0, 0); else if (c0 == 'g') fillAll(0, 255, 0); else if (c0 == 'u') fillAll(0, 0, 255); else if (c0 == 'w') fillAll(255, 255, 255); else { clearAll(); fxLevel = 0; }
+    if (c0 == 'r') fillAll(255, 0, 0); else if (c0 == 'g') fillAll(0, 255, 0); else if (c0 == 'u') fillAll(0, 0, 255); else if (c0 == 'w') fillAll(255, 255, 255); else { clearAll(); fxDirty = true; }   // o = 색 명령 끝내고 표시·연출로 돌아감
     showLeds(); io.printf("# 전체 %s, 밝기 %u%%\n", c0 == 'r' ? "빨강" : c0 == 'g' ? "초록" : c0 == 'u' ? "파랑" : c0 == 'w' ? "흰색" : "끔", bright);
   }
   else if (c0 == 'g' && commandLength == 2 && val >= 0 && val < RANGE_LEVELS) { applyRange(uint8_t(val)); prefs.putUChar("range", rangeLevel); }
-  else if (c0 == 'a' && commandLength == 1) { autoFx = !autoFx; manual = false; if (!autoFx) { clearAll(); showLeds(); fxLevel = 0; } io.printf("# 태그 연출 %s\n", autoFx ? "켬" : "끔"); }
+  else if (c0 == 'm' && commandLength >= 2) {
+    if (val >= 0 && val <= MAX_PIX) { markN = uint16_t(val); prefs.putUShort("mark", markN); manual = false; fxDirty = true; io.printf("# 리더 자리 표시 %u칸 (%s 쪽), 저장됨\n", markN, markAtEnd ? "끝" : "처음"); }
+    else io.printf("# m0..m%u\n", MAX_PIX);
+  }
+  else if (c0 == 'k' && commandLength == 2 && (val == 0 || val == 1)) { markAtEnd = val == 1; prefs.putBool("markEnd", markAtEnd); manual = false; fxDirty = true; io.printf("# 리더 자리 표시 %s 쪽, 저장됨\n", markAtEnd ? "끝" : "처음"); }
+  else if (c0 == 'a' && commandLength == 1) { autoFx = !autoFx; manual = false; fxDirty = true; if (!autoFx) { clearAll(); showLeds(); reach = 0; } io.printf("# 태그 연출 %s\n", autoFx ? "켬" : "끔"); }
   else if (c0 == 'l' && commandLength == 1) { manual = true; fillAll(FX_R, FX_G, FX_B); showLeds(); io.println("# LED steady pompo warm white; brightness unchanged"); }
   else if (c0 == 'v' && commandLength == 1) { verbose = !verbose; io.printf("# 읽힐 때마다 보기 %s\n", verbose ? "켬" : "끔"); }
   else if (c0 == 's' && commandLength == 1) { running = true; io.println("# READING"); }
@@ -217,7 +239,7 @@ void pollBus() {
   while (busSerial.available()) {
     const char c = char(busSerial.read());
     if (c == '\n' || c == '\r') {
-      bool ok = !busTooLong && busLength >= 1 && busLength <= 4 && strchr("1cnbqrguwoavsxiphetgl", busCmd[0]) != nullptr;
+      bool ok = !busTooLong && busLength >= 1 && busLength <= 4 && strchr("1cnbqrguwoavsxiphetglmk", busCmd[0]) != nullptr;
       for (uint8_t i = 1; ok && i < busLength; ++i) if (busCmd[i] < '0' || busCmd[i] > '9') ok = false;
       if (ok) { memcpy(command, busCmd, busLength); commandLength = busLength; handleCommand(); }
       busLength = 0; busTooLong = false;
@@ -241,6 +263,8 @@ void setup() {
   prefs.begin("hand-rc522", false);
   rangeLevel = prefs.getUChar("range", RANGE_DEFAULT);
   if (rangeLevel >= RANGE_LEVELS) rangeLevel = RANGE_DEFAULT;
+  markN = prefs.getUShort("mark", 20); if (markN > MAX_PIX) markN = 20;
+  markAtEnd = prefs.getBool("markEnd", true);
   SPI.begin(RC_SCK, RC_MISO, RC_MOSI, RC_SS);
   initReader();
   reportVersion();
@@ -288,12 +312,12 @@ void loop() {
   }
   if (autoFx && !manual && now - lastFx >= 20) {
     lastFx = now;
-    int16_t target = tagPresent ? 255 : 0;
-    if (fxLevel != target) {
-      fxLevel += (target > fxLevel) ? 8 : -8;
-      if (fxLevel > 255) fxLevel = 255; if (fxLevel < 0) fxLevel = 0;
-      fillAll(uint8_t(fxLevel * FX_R / 255), uint8_t(fxLevel * FX_G / 255), uint8_t(fxLevel * FX_B / 255));
-      showLeds();
+    const int32_t target = int32_t(tagPresent ? nPix : min(markN, nPix)) * 16;
+    if (reach != target || fxDirty) {
+      const int32_t up = max<int32_t>(16, int32_t(nPix) * 16 / 30), down = max<int32_t>(8, int32_t(nPix) * 16 / 60);
+      if (reach < target) reach = min(target, reach + up); else if (reach > target) reach = max(target, reach - down);
+      fxDirty = false;
+      drawReach();
     }
   }
   delay(1);
