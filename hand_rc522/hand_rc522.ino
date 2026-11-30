@@ -2,8 +2,9 @@
 // M7E(UHF) 발열 때문에 리더를 RC522 로 바꾼 판. LED·통신선·브리지로 가는 글 형식은 hand_bench_test 와 같음
 // 배선 (RC522 는 3.3V 만. 5V 넣지 말 것)
 //   RC522 3.3V -> 보드 3V3, GND -> GND
-//   RC522 SDA -> 10번, SCK -> 12번, MOSI -> 11번, MISO -> 13번, RST -> 14번, IRQ 는 비움
-//   LED DIN 16번, 통신 모듈 17번->RX / TX->18번 은 그대로. M7E 선(4·6번)은 안 씀
+//   RC522 SCK -> 4번, MISO -> 5번, MOSI -> 6번, SDA -> 7번, RST -> 15번, IRQ 는 비움
+//   (11/30 사용자 요청: M7E 때 단자에 물려 있던 4번·6번 선과 GND 선을 그대로 씀. 11/3 rc522-magnet-test 와 같은 핀)
+//   LED DIN 16번, 통신 모듈 17번->RX / TX->18번 은 그대로
 // 태그 = NFC(MIFARE·NTAG). 태그 UID 를 TAG_ON,<UID>,rssi=0 으로 보냄 (RC522 는 세기 값이 없어서 0)
 // 읽기 처리·자동 복구는 rc522-magnet-test v2.0 (11/3~4 시험판)에서 가져옴
 #include <Arduino.h>
@@ -11,7 +12,7 @@
 #include <MFRC522.h>
 #include <Preferences.h>
 
-constexpr uint8_t RC_SS = 10, RC_MOSI = 11, RC_SCK = 12, RC_MISO = 13, RC_RST = 14;
+constexpr uint8_t RC_SCK = 4, RC_MISO = 5, RC_MOSI = 6, RC_SS = 7, RC_RST = 15;
 constexpr uint8_t LED_PIN = 16, BUS_TX = 17, BUS_RX = 18;
 HardwareSerial busSerial(2);            // 통신 모듈 (RS485)
 
@@ -258,7 +259,7 @@ void setup() {
   ledOk = rmtInit(LED_PIN, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000);
   clearAll(); uint16_t keep = nPix; nPix = MAX_PIX; showLeds(); nPix = keep;
   delay(800);
-  io.println("# 푸빌라 손 RC522 판. LED DIN=16번, RC522 SDA=10 MOSI=11 SCK=12 MISO=13 RST=14 (3.3V), 통신 모듈 17번->RX / TX->18번. h = 도움말");
+  io.println("# 푸빌라 손 RC522 판. LED DIN=16번, RC522 SCK=4 MISO=5 MOSI=6 SDA=7 RST=15 (3.3V), 통신 모듈 17번->RX / TX->18번. h = 도움말");
   if (!ledOk) io.println("# ERROR LED 출력 준비 실패");
   prefs.begin("hand-rc522", false);
   rangeLevel = prefs.getUChar("range", RANGE_DEFAULT);
