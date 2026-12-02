@@ -11,6 +11,18 @@
 #include "driver/gpio.h"
 
 constexpr uint8_t RFID_RX = 6, RFID_TX = 4, LED_PIN = 16, BUS_TX = 17, BUS_RX = 18;
+constexpr uint8_t FAN_PIN = 15;          // 12V 팬용 모스펫 모듈(LR7843) PWM 단자. 높음 = 팬 돔 (2026-12-02)
+uint8_t fanPct = 100;                    // 팬 세기 % (f 명령, 저장됨). 기본 100 = 상시 켬
+bool fanPwmOn = false;
+void applyFan() {
+  if (fanPct == 0 || fanPct == 100) {
+    if (fanPwmOn) { ledcDetach(FAN_PIN); fanPwmOn = false; }
+    pinMode(FAN_PIN, OUTPUT); digitalWrite(FAN_PIN, fanPct ? HIGH : LOW);
+  } else {
+    if (!fanPwmOn) fanPwmOn = ledcAttach(FAN_PIN, 1000, 8);   // 1kHz (모듈 한계 안쪽)
+    ledcWrite(FAN_PIN, uint32_t(fanPct) * 255 / 100);
+  }
+}
 HardwareSerial busSerial(2);            // 통신 모듈 (RS485)
 
 // USB-C 두 곳(보드 자체 USB, COM 포트 칩)과 통신선에 같은 글을 보냄. 명령은 USB 두 곳에서 받음 (통신선 명령은 loop 에서 따로)
@@ -71,6 +83,8 @@ void loadPower() {
   const int16_t value = settings.getShort("power-cdbm", -1);
   if (value >= 0 && value <= 2700 && value % 100 == 0) { savedPowerCdbm = value; powerCdbm = value; }
   io.printf("# POWER BOOT power=%.2f dBm saved=%s\n", powerCdbm / 100.0, savedPowerCdbm >= 0 ? "yes" : "no");
+  const uint8_t f = settings.getUChar("fan-pct", 100);
+  if (f <= 100) { fanPct = f; applyFan(); }
 }
 void savePower() {
   if (!settingsOpen) { io.println("# POWER SAVE ERROR: storage unavailable"); return; }
@@ -292,6 +306,9 @@ void help() {
   io.println("# ---- 태그 ----");
   io.println("# i = 리더 다시 연결   s = 읽기 시작   x = 읽기 멈춤   p5..p27 = 출력 dBm   v = 읽힐 때마다 한 줄씩 보기 켬/끔");
   io.println("# e0 = 리더 쉴 때 전력 기본   e1 = 절전   e2 = 깊은 절전   t60 = 60초마다 온도 기록(t0 = 끔)");
+  io.println("# ---- 팬 (15번) ----");
+  io.println("# f100 = 상시 켬(기본)   f0 = 끔   f60 = 세기 60%   보드에 저장됨");
+  io.printf("# FAN %u%%\n", fanPct);
   io.printf("# 지금: 칸 %u, 밝기 %u%%, 색 순서 %s, 연출 %s, 리더 %s\n", nPix, bright, ORD_NAME[order], autoFx ? "켬" : "끔", running ? "읽는 중" : ready ? "멈춤" : "연결 안 됨");
 }
 
@@ -425,11 +442,17 @@ void handleCommand() {
     tempLogMs = uint32_t(val) * 1000; lastTempLog = millis();
     io.printf("# 온도 기록 %s (%ld초마다, 태그 없을 때만 읽기를 2초쯤 끊음)\n", val ? "켬" : "끔", val);
   }
+  else if (c0 == 'f' && commandLength >= 2 && val >= 0 && val <= 100) {
+    fanPct = uint8_t(val); applyFan();
+    const bool saved = settingsOpen && settings.putUChar("fan-pct", fanPct) == 1;
+    io.printf("# FAN %u%% %s\n", fanPct, saved ? "저장됨" : "저장 실패");
+  }
   else help();
   commandLength = 0;
 }
 
 void setup() {
+  pinMode(FAN_PIN, OUTPUT); digitalWrite(FAN_PIN, HIGH);   // 켜지자마자 팬 돔 (저장값은 loadPower 에서 적용)
   readerSerial.onReceiveError([](hardwareSerial_error_t error) { ++rxUartErrors; });
   Serial.setTxBufferSize(4096);
   Serial.begin(115200);
@@ -441,7 +464,7 @@ void setup() {
   clearAll(); uint16_t keep = nPix; nPix = MAX_PIX; showLeds(); nPix = keep;   // 켜질 때 전체 끔
   pinMode(RFID_TX, INPUT); pinMode(RFID_RX, INPUT);   // 리더 선은 initializeReader 에서 잡음
   delay(800);
-  io.println("# 푸빌라 손 책상 시험. LED DIN=16번, 태그 리더 4번->RXI / TXO->6번, 통신 모듈 17번->RX / TX->18번. h = 도움말");
+  io.println("# 푸빌라 손 책상 시험. LED DIN=16번, 태그 리더 4번->RXI / TXO->6번, 통신 모듈 17번->RX / TX->18번, 팬 모듈 PWM=15번. h = 도움말");
   if (!ledOk) io.println("# ERROR LED 출력 준비 실패");
   else io.println("# LED RMT ready: original output restored");
   loadPower();
@@ -459,7 +482,7 @@ void pollBus() {
   while (busSerial.available()) {
     const char c = char(busSerial.read());
     if (c == '\n' || c == '\r') {
-      bool ok = !busTooLong && busLength >= 1 && busLength <= 4 && strchr("1cnbqrguwoavsxiphet", busCmd[0]) != nullptr;
+      bool ok = !busTooLong && busLength >= 1 && busLength <= 4 && strchr("1cnbqrguwoavsxiphetf", busCmd[0]) != nullptr;
       for (uint8_t i = 1; ok && i < busLength; ++i) if (busCmd[i] < '0' || busCmd[i] > '9') ok = false;
       if (ok) { memcpy(command, busCmd, busLength); commandLength = busLength; handleCommand(); }
       busLength = 0; busTooLong = false;
@@ -568,9 +591,9 @@ void loop() {
   }
   if (now - lastHealth >= 10000) {
     lastHealth = now;
-    io.printf("# HEALTH frames=%lu bad_crc=%lu uart_errors=%lu tags=%lu thermal=%lu running=%u level=%u rf_fault=%u pmode=%u\n",
+    io.printf("# HEALTH frames=%lu bad_crc=%lu uart_errors=%lu tags=%lu thermal=%lu running=%u level=%u rf_fault=%u pmode=%u fan=%u\n",
               (unsigned long)rxFrames, (unsigned long)rxBadCrc, (unsigned long)rxUartErrors,
-              (unsigned long)rxTags, (unsigned long)rxThermal, running, thermalLevel, rfFaultCount, readerPowerMode);
+              (unsigned long)rxTags, (unsigned long)rxThermal, running, thermalLevel, rfFaultCount, readerPowerMode, fanPct);
   }
   if (running && now - lastReport >= 1000) {
     if (verbose) io.printf("# 1초 동안 %lu 번 읽힘\n", (unsigned long)tagCount);
