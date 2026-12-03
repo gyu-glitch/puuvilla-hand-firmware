@@ -12,15 +12,24 @@
 
 constexpr uint8_t RFID_RX = 6, RFID_TX = 4, LED_PIN = 16, BUS_TX = 17, BUS_RX = 18;
 constexpr uint8_t FAN_PIN = 15;          // 12V 팬용 모스펫 모듈(LR7843) PWM 단자. 높음 = 팬 돔 (2026-12-02)
-uint8_t fanPct = 100;                    // 팬 세기 % (f 명령, 저장됨). 기본 100 = 상시 켬
+// 팬 모드 (2026-12-03): 자동 = 리더 온도를 보고 켜고 끔, 수동 = f 로 정한 세기 그대로. 모두 보드에 저장됨
+uint8_t fanPct = 100;                    // 수동 세기 % (f 명령)
+bool fanAuto = true;                     // 자동 모드 (F1 / F0). 기본 자동
+uint8_t fanOnC = 72, fanOffC = 65;       // 자동: 이 온도를 넘으면 켬 (H72) / 이 온도 아래로 가면 끔 (L65)
+uint16_t fanCheckS = 60;                 // 자동: 리더 온도 확인 간격 초 (T60). 태그 없을 때만 읽기를 2초쯤 끊고 물음
+bool fanAutoRun = true;                  // 자동 모드에서 지금 켤지. 켜질 때와 온도를 못 읽을 땐 켬 (안전 쪽)
+int16_t readerTempC = -128;              // 마지막으로 읽은 리더 온도
+uint32_t readerTempAt = 0;               // 그때 millis (0 = 아직 없음)
+uint8_t fanOut = 100;                    // 지금 15번으로 내보내는 세기 %
 bool fanPwmOn = false;
 void applyFan() {
-  if (fanPct == 0 || fanPct == 100) {
+  fanOut = fanAuto ? (fanAutoRun ? 100 : 0) : fanPct;
+  if (fanOut == 0 || fanOut == 100) {
     if (fanPwmOn) { ledcDetach(FAN_PIN); fanPwmOn = false; }
-    pinMode(FAN_PIN, OUTPUT); digitalWrite(FAN_PIN, fanPct ? HIGH : LOW);
+    pinMode(FAN_PIN, OUTPUT); digitalWrite(FAN_PIN, fanOut ? HIGH : LOW);
   } else {
     if (!fanPwmOn) fanPwmOn = ledcAttach(FAN_PIN, 1000, 8);   // 1kHz (모듈 한계 안쪽)
-    ledcWrite(FAN_PIN, uint32_t(fanPct) * 255 / 100);
+    ledcWrite(FAN_PIN, uint32_t(fanOut) * 255 / 100);
   }
 }
 HardwareSerial busSerial(2);            // 통신 모듈 (RS485)
@@ -77,14 +86,56 @@ int16_t powerCdbm = 1000;
 Preferences settings;
 bool settingsOpen = false;
 int16_t savedPowerCdbm = -1;
+
+// ---------------- 팬 ----------------
+uint32_t readerTempAge() { return readerTempAt ? (millis() - readerTempAt) / 1000 : 0; }
+// 관리자 패널이 읽기 좋게 이름=값 한 줄
+void fanReport() {
+  io.printf("# FAN mode=%s out=%u manual=%u on=%u off=%u check=%u temp=%d temp_age=%ld\n",
+            fanAuto ? "auto" : "manual", fanOut, fanPct, fanOnC, fanOffC, fanCheckS,
+            readerTempAt ? int(readerTempC) : -1, readerTempAt ? long(readerTempAge()) : -1L);
+}
+bool fanSave() {
+  if (!settingsOpen) return false;
+  return settings.putUChar("fan-pct", fanPct) == 1 && settings.putUChar("fan-auto", fanAuto ? 1 : 0) == 1 &&
+         settings.putUChar("fan-on", fanOnC) == 1 && settings.putUChar("fan-off", fanOffC) == 1 &&
+         settings.putUShort("fan-chk", fanCheckS) == 2;
+}
+void loadFan() {
+  const uint8_t f = settings.getUChar("fan-pct", 100);
+  if (f <= 100) fanPct = f;
+  fanAuto = settings.getUChar("fan-auto", 1) != 0;
+  const uint8_t on = settings.getUChar("fan-on", 72), off = settings.getUChar("fan-off", 65);
+  if (on >= 30 && on <= 100 && off >= 20 && off < on) { fanOnC = on; fanOffC = off; }
+  const uint16_t chk = settings.getUShort("fan-chk", 60);
+  if (chk >= 10 && chk <= 600) fanCheckS = chk;
+  fanAutoRun = true;                     // 온도를 읽기 전에는 켜 둠
+  applyFan();
+  fanReport();
+}
+// 자동 모드 판단. 켜는 온도를 넘으면 켜고, 끄는 온도 아래로 가면 끔. 그 사이에서는 그대로
+void fanDecide(const char *why) {
+  if (!fanAuto) return;
+  const bool was = fanAutoRun;
+  const bool fresh = readerTempAt && readerTempAge() <= 2UL * fanCheckS + 15;
+  if (!fresh) fanAutoRun = true;
+  else if (readerTempC > fanOnC) fanAutoRun = true;
+  else if (readerTempC < fanOffC) fanAutoRun = false;
+  applyFan();
+  if (was != fanAutoRun) {
+    if (fresh) io.printf("# FAN AUTO %s: 리더 %dC (켬 %uC 초과 / 끔 %uC 미만) %s\n", fanAutoRun ? "켬" : "끔", int(readerTempC), fanOnC, fanOffC, why);
+    else io.printf("# FAN AUTO 켬: 리더 온도를 %u초 넘게 못 읽어 안전하게 켬\n", unsigned(2UL * fanCheckS + 15));
+  }
+}
+void fanTemp(int16_t c) { readerTempC = c; readerTempAt = millis() ? millis() : 1; fanDecide(""); }
+
 void loadPower() {
   settingsOpen = settings.begin("hand-reader", false);
   if (!settingsOpen) { io.println("# POWER SAVE ERROR: storage unavailable"); return; }
   const int16_t value = settings.getShort("power-cdbm", -1);
   if (value >= 0 && value <= 2700 && value % 100 == 0) { savedPowerCdbm = value; powerCdbm = value; }
   io.printf("# POWER BOOT power=%.2f dBm saved=%s\n", powerCdbm / 100.0, savedPowerCdbm >= 0 ? "yes" : "no");
-  const uint8_t f = settings.getUChar("fan-pct", 100);
-  if (f <= 100) { fanPct = f; applyFan(); }
+  loadFan();
 }
 void savePower() {
   if (!settingsOpen) { io.println("# POWER SAVE ERROR: storage unavailable"); return; }
@@ -169,8 +220,10 @@ void readerLines(bool on) {
 }
 void reportTemperature() {
   reader.sendMessage(0x72);
-  if (reader.msg[0] == ALL_GOOD && reader.msg[3] == 0 && reader.msg[4] == 0 && reader.msg[1] >= 1)
+  if (reader.msg[0] == ALL_GOOD && reader.msg[3] == 0 && reader.msg[4] == 0 && reader.msg[1] >= 1) {
     io.printf("# READER TEMPERATURE %d C\n", int(int8_t(reader.msg[5])));
+    fanTemp(int8_t(reader.msg[5]));
+  }
   else io.println("# READER TEMPERATURE unavailable; reading settings unchanged");
 }
 // 2026-11-24 발열 줄이기: 리더가 쉬는 동안의 전력 모드. 0 = FULL(기본, 0.665W) 1 = MINSAVE(0.14W) 2 = SLEEP(0.08W)
@@ -306,9 +359,11 @@ void help() {
   io.println("# ---- 태그 ----");
   io.println("# i = 리더 다시 연결   s = 읽기 시작   x = 읽기 멈춤   p5..p27 = 출력 dBm   v = 읽힐 때마다 한 줄씩 보기 켬/끔");
   io.println("# e0 = 리더 쉴 때 전력 기본   e1 = 절전   e2 = 깊은 절전   t60 = 60초마다 온도 기록(t0 = 끔)");
-  io.println("# ---- 팬 (15번) ----");
-  io.println("# f100 = 상시 켬(기본)   f0 = 끔   f60 = 세기 60%   보드에 저장됨");
-  io.printf("# FAN %u%%\n", fanPct);
+  io.println("# ---- 팬 (15번) ---- 모두 보드에 저장됨");
+  io.println("# F1 = 자동(리더 온도로 켜고 끔, 기본)   F0 = 수동   F = 팬 상태 한 줄");
+  io.println("# H72 = 자동: 72도를 넘으면 켬   L65 = 자동: 65도 아래로 가면 끔   T60 = 자동: 60초마다 온도 확인(10..600)");
+  io.println("# f100 = 수동 켬   f0 = 수동 끔   f60 = 수동 세기 60%  (f 를 보내면 수동으로 바뀜)");
+  fanReport();
   io.printf("# 지금: 칸 %u, 밝기 %u%%, 색 순서 %s, 연출 %s, 리더 %s\n", nPix, bright, ORD_NAME[order], autoFx ? "켬" : "끔", running ? "읽는 중" : ready ? "멈춤" : "연결 안 됨");
 }
 
@@ -443,9 +498,28 @@ void handleCommand() {
     io.printf("# 온도 기록 %s (%ld초마다, 태그 없을 때만 읽기를 2초쯤 끊음)\n", val ? "켬" : "끔", val);
   }
   else if (c0 == 'f' && commandLength >= 2 && val >= 0 && val <= 100) {
-    fanPct = uint8_t(val); applyFan();
-    const bool saved = settingsOpen && settings.putUChar("fan-pct", fanPct) == 1;
-    io.printf("# FAN %u%% %s\n", fanPct, saved ? "저장됨" : "저장 실패");
+    fanPct = uint8_t(val); fanAuto = false; applyFan();
+    io.printf("# FAN 수동 %u%% %s\n", fanPct, fanSave() ? "저장됨" : "저장 실패"); fanReport();
+  }
+  else if (c0 == 'F' && commandLength == 1) fanReport();
+  else if (c0 == 'F' && commandLength == 2 && (val == 0 || val == 1)) {
+    fanAuto = val == 1;
+    if (fanAuto) { fanAutoRun = fanOut > 0; fanDecide("(자동 켬)"); lastTempLog = 0; }   // 곧바로 온도 확인
+    applyFan();
+    io.printf("# FAN %s %s\n", fanAuto ? "자동" : "수동", fanSave() ? "저장됨" : "저장 실패"); fanReport();
+  }
+  else if ((c0 == 'H' || c0 == 'L') && commandLength >= 2) {
+    const bool on = c0 == 'H';
+    if (on ? (val < 30 || val > 100 || val <= fanOffC) : (val < 20 || val > 95 || val >= fanOnC))
+      io.printf("# FAN ERROR %s: 켜는 온도(H %u)가 끄는 온도(L %u)보다 높아야 함. H30..H100, L20..L95\n", on ? "H" : "L", fanOnC, fanOffC);
+    else {
+      (on ? fanOnC : fanOffC) = uint8_t(val); fanDecide("(온도 설정 바뀜)");
+      io.printf("# FAN %s %ldC %s\n", on ? "켜는 온도" : "끄는 온도", val, fanSave() ? "저장됨" : "저장 실패"); fanReport();
+    }
+  }
+  else if (c0 == 'T' && commandLength >= 3 && val >= 10 && val <= 600) {
+    fanCheckS = uint16_t(val);
+    io.printf("# FAN 온도 확인 %u초마다 %s\n", fanCheckS, fanSave() ? "저장됨" : "저장 실패"); fanReport();
   }
   else help();
   commandLength = 0;
@@ -482,7 +556,7 @@ void pollBus() {
   while (busSerial.available()) {
     const char c = char(busSerial.read());
     if (c == '\n' || c == '\r') {
-      bool ok = !busTooLong && busLength >= 1 && busLength <= 4 && strchr("1cnbqrguwoavsxiphetf", busCmd[0]) != nullptr;
+      bool ok = !busTooLong && busLength >= 1 && busLength <= 4 && strchr("1cnbqrguwoavsxiphetfFHLT", busCmd[0]) != nullptr;
       for (uint8_t i = 1; ok && i < busLength; ++i) if (busCmd[i] < '0' || busCmd[i] > '9') ok = false;
       if (ok) { memcpy(command, busCmd, busLength); commandLength = busLength; handleCommand(); }
       busLength = 0; busTooLong = false;
@@ -575,8 +649,15 @@ void loop() {
     initializeReader(); startReading();
   }
   if (tagPresent && now - lastTag >= tagGoneMs()) { tagPresent = false; io.println("TAG_OFF"); }
-  // 온도 기록: 태그가 없을 때만 읽기를 잠깐 멈추고 온도를 물은 뒤 바로 다시 읽음
-  if (tempLogMs && running && !tagPresent && now - lastTempLog >= tempLogMs) {
+  // 온도 기록(t)·자동 팬(T): 태그가 없을 때만 읽기를 잠깐 멈추고 온도를 물은 뒤 바로 다시 읽음
+  uint32_t tempEvery = tempLogMs;
+  if (fanAuto && (!tempEvery || uint32_t(fanCheckS) * 1000 < tempEvery)) tempEvery = uint32_t(fanCheckS) * 1000;
+  if (tempEvery && ready && !running && readerLinesOn && now - lastTempLog >= tempEvery) {
+    lastTempLog = now;
+    reader.getVersion();
+    if (reader.msg[0] == ALL_GOOD && reader.msg[3] == 0 && reader.msg[4] == 0) reportTemperature();
+  }
+  if (tempEvery && running && !tagPresent && now - lastTempLog >= tempEvery) {
     lastTempLog = now;
     stopRF(); reader.getVersion();
     if (reader.msg[0] == ALL_GOOD && reader.msg[3] == 0 && reader.msg[4] == 0) reportTemperature();
@@ -589,11 +670,13 @@ void loop() {
     }
     lastFrameMs = millis();
   }
+  if (fanAuto && !fanAutoRun && readerTempAge() > 2UL * fanCheckS + 15) fanDecide("");
   if (now - lastHealth >= 10000) {
     lastHealth = now;
-    io.printf("# HEALTH frames=%lu bad_crc=%lu uart_errors=%lu tags=%lu thermal=%lu running=%u level=%u rf_fault=%u pmode=%u fan=%u\n",
+    io.printf("# HEALTH frames=%lu bad_crc=%lu uart_errors=%lu tags=%lu thermal=%lu running=%u level=%u rf_fault=%u pmode=%u fan=%u fan_mode=%s fan_on=%u fan_off=%u temp=%d temp_age=%ld\n",
               (unsigned long)rxFrames, (unsigned long)rxBadCrc, (unsigned long)rxUartErrors,
-              (unsigned long)rxTags, (unsigned long)rxThermal, running, thermalLevel, rfFaultCount, readerPowerMode, fanPct);
+              (unsigned long)rxTags, (unsigned long)rxThermal, running, thermalLevel, rfFaultCount, readerPowerMode, fanOut,
+              fanAuto ? "auto" : "manual", fanOnC, fanOffC, readerTempAt ? int(readerTempC) : -1, readerTempAt ? long(readerTempAge()) : -1L);
   }
   if (running && now - lastReport >= 1000) {
     if (verbose) io.printf("# 1초 동안 %lu 번 읽힘\n", (unsigned long)tagCount);
